@@ -8,11 +8,12 @@ MODULE module_timediff
 
   use        types_mod, only : r8, i8
   use time_manager_mod, only : time_type, set_date_gregorian, get_time
+  use    utilities_mod, only : error_handler, E_ERR
 
   implicit none
   private
 
-public :: time_diff, find_time_index
+public :: time_diff, find_time_index, time_seconds
 
 CONTAINS
 
@@ -57,12 +58,39 @@ SUBROUTINE time_diff(stime,etime,diff)
   diff = e_secs - s_secs
 
   if ( diff < 0 ) then
-     print*,sss,ess,sdd,edd,e_secs,s_secs,diff
-     print*, "your time difference is negative - aborting:"
-     stop 'time_diff'
+     ! error_handler exits with a non-zero status, so calling scripts can
+     ! detect the failure ('stop' returned 0 and the failure went unnoticed).
+     call error_handler(E_ERR, 'time_diff', &
+          'negative time difference: '//stime//' is later than '//etime)
   endif
 
 END SUBROUTINE time_diff
+
+FUNCTION time_seconds(stime) RESULT(secs)
+!#######################################
+! seconds since the start of the Gregorian calendar for a
+! WRF time string 'YYYY-MM-DD_hh:mm:ss'
+!#######################################
+  implicit none
+
+  character(len=19), intent(in) :: stime
+  integer(i8)                   :: secs
+
+  type(time_type) :: sdate
+  integer         :: yy, mm, dd, hh, mi, ss
+
+  read(stime(1:4),*)   yy
+  read(stime(6:7),*)   mm
+  read(stime(9:10),*)  dd
+  read(stime(12:13),*) hh
+  read(stime(15:16),*) mi
+  read(stime(18:19),*) ss
+
+  sdate = set_date_gregorian(yy,mm,dd,hh,mi,ss)
+  call get_time(sdate, ss, dd)
+  secs = ss + dd*86400_i8
+
+END FUNCTION time_seconds
 
 SUBROUTINE find_time_index(timelist, time_to_find, ntimes, itime)
 !################################################

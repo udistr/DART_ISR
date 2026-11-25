@@ -69,6 +69,11 @@ real(r8), allocatable, dimension(:,:,:) :: u_mean, v_mean, w_mean
 
 real(r8), allocatable, dimension(:,  :) :: mu, mu_mean, mub, msfu, msfv, msfm
 
+! hybrid vertical coordinate coefficients (c1=1, c2=0 for terrain-following)
+real(r8), allocatable, dimension(:) :: c1h, c2h, c1f, c2f
+character(len=20) :: in_name, in_name_mean
+integer :: nz
+
 integer :: east_end, north_end
 
 logical, parameter :: debug = .false.
@@ -212,7 +217,10 @@ do n=1,num2d
    case ('MAPFAC_U') ;
       allocate(msfu(dims(1), dims(2)))
 
-      call get_var_2d_real_cdf( wrf_output_file, trim(var2d(n)), msfu, &
+      ! WRF couples u with the y-direction map factor (MAPFAC_UY); on a
+      ! lat-lon grid it differs from MAPFAC_U (=MAPFAC_UX).
+      call get_var_2d_real_cdf( wrf_output_file, &
+           trim(first_existing(wrf_output_file, 'MAPFAC_UY', 'MAPFAC_U')), msfu, &
            dims(1), dims(2), 1, debug )
 
       if(debug) then
@@ -225,7 +233,9 @@ do n=1,num2d
    case ('MAPFAC_V') ;
       allocate(msfv(dims(1), dims(2)))
 
-      call get_var_2d_real_cdf( wrf_output_file, trim(var2d(n)), msfv, &
+      ! WRF couples v with the x-direction map factor (MAPFAC_VX)
+      call get_var_2d_real_cdf( wrf_output_file, &
+           trim(first_existing(wrf_output_file, 'MAPFAC_VX', 'MAPFAC_V')), msfv, &
            dims(1), dims(2), 1, debug )
 
       if(debug) then
@@ -238,7 +248,9 @@ do n=1,num2d
    case ('MAPFAC_M') ;
       allocate(msfm(dims(1), dims(2)))
 
-      call get_var_2d_real_cdf( wrf_output_file, trim(var2d(n)), msfm, &
+      ! WRF couples w with the y-direction map factor (MAPFAC_MY)
+      call get_var_2d_real_cdf( wrf_output_file, &
+           trim(first_existing(wrf_output_file, 'MAPFAC_MY', 'MAPFAC_M')), msfm, &
            dims(1), dims(2), 1, debug )
 
       if(debug) then
@@ -261,9 +273,15 @@ if(debug) then
 endif
 
 if(east_end < 1 .or. north_end < 1) then
-   write(unit=*, fmt='(a)') 'Wrong data for Boundary.'
-   stop
+   write(msgstring, *) 'Wrong data for Boundary (east_end or north_end < 1).'
+   call error_handler(E_ERR,'update_wrf_bc',msgstring,source,revision,revdate)
 endif
+
+!--hybrid vertical coordinate coefficients (WRF >= 3.9; defaults otherwise)
+call get_dims_cdf( wrf_output_file, 'T', dims, ndims, debug )
+nz = dims(3)
+allocate(c1h(nz), c2h(nz), c1f(nz+1), c2f(nz+1))
+call get_hybrid_coefs( wrf_output_file, nz, c1h, c2h, c1f, c2f )
 
 !---------------------------------------------------------------------
 
@@ -435,9 +453,11 @@ endif
 
 !---------------------------------------------------------------------
 !--Couple u, v, w.
-   call couple_uvw ( u, v, w, mu, mub, msfu, msfv, msfm, ids, ide, jds, jde, kds, kde )
+   call couple_uvw ( u, v, w, mu, mub, msfu, msfv, msfm, c1h, c2h, c1f, c2f, &
+                     ids, ide, jds, jde, kds, kde )
 
-   call couple_uvw ( u_mean, v_mean, w_mean, mu_mean, mub, msfu, msfv, msfm, ids, ide, jds, jde, kds, kde )
+   call couple_uvw ( u_mean, v_mean, w_mean, mu_mean, mub, msfu, msfv, msfm, c1h, c2h, c1f, c2f, &
+                     ids, ide, jds, jde, kds, kde )
 
    if(debug) then
       write(unit=*, fmt='(a,e20.12,4x)') &
@@ -473,26 +493,37 @@ endif
             full3d_mean(:,:,:)=w_mean(:,:,:)
          case ('T', 'PH', 'QVAPOR', 'QCLOUD', 'QRAIN', 'QICE', 'QSNOW', 'QGRAUP', 'QNICE') ;
 
-            call get_var_3d_real_cdf( wrf_output_file, trim(var3d(n)), full3d, &
+            ! In WRF >= 4 the T_B* boundary arrays hold the prognostic
+            ! potential temperature, which is written as THM (moist theta
+            ! if use_theta_m=1). THM is also what DART updates; the T
+            ! variable in a cycled wrfinput is a stale diagnostic.
+            in_name      = trim(var3d(n))
+            in_name_mean = trim(var3d(n))
+            if (trim(var3d(n)) == 'T') then
+               in_name      = first_existing(wrf_output_file,      'THM', 'T')
+               in_name_mean = first_existing(wrf_mean_output_file, 'THM', 'T')
+            endif
+
+            call get_var_3d_real_cdf( wrf_output_file, trim(in_name), full3d, &
                                       dims(1), dims(2), dims(3), 1, debug )
 
-            call get_var_3d_real_cdf( wrf_mean_output_file, trim(var3d(n)), full3d_mean, &
+            call get_var_3d_real_cdf( wrf_mean_output_file, trim(in_name_mean), full3d_mean, &
                                       dims(1), dims(2), dims(3), 1, debug )
 
             if(debug) then
                write(unit=*, fmt='(3a,e20.12,4x)') &
-                    'Before couple Sampe ', trim(var3d(n)), &
+                    'Before couple Sampe ', trim(in_name), &
                     '=', full3d(dims(1)/2,dims(2)/2,dims(3)/2)
             endif
 
-            do k=1,dims(3)
-            do j=1,dims(2)
-            do i=1,dims(1)
-               full3d(i,j,k)=full3d(i,j,k)*(mu(i,j)+mub(i,j))
-               full3d_mean(i,j,k)=full3d_mean(i,j,k)*(mu_mean(i,j)+mub(i,j))
-            enddo
-            enddo
-            enddo
+            ! couple with the (hybrid) column mass exactly as WRF does
+            if (trim(var3d(n)) == 'PH') then
+               call couple_mass(full3d,      mu,      mub, c1f, c2f, dims(1), dims(2), dims(3))
+               call couple_mass(full3d_mean, mu_mean, mub, c1f, c2f, dims(1), dims(2), dims(3))
+            else
+               call couple_mass(full3d,      mu,      mub, c1h, c2h, dims(1), dims(2), dims(3))
+               call couple_mass(full3d_mean, mu_mean, mub, c1h, c2h, dims(1), dims(2), dims(3))
+            endif
 
             if(debug) then
                write(unit=*, fmt='(3a,e20.12,4x)') &
@@ -567,9 +598,8 @@ endif
                enddo
                enddo
             case default ;
-               print *, 'It is impossible here.'
-               print *, 'bdyname(', m, ')=', trim(bdyname(m))
-               stop
+               write(msgstring, *) 'impossible bdyname(', m, ')=', trim(bdyname(m))
+               call error_handler(E_ERR,'update_wrf_bc',msgstring,source,revision,revdate)
          end select
 
 !--------Make sure that microphysics variables at the end of the interval are not negatives.
@@ -622,6 +652,7 @@ endif
    deallocate(u_mean)
    deallocate(v_mean)
    deallocate(w_mean)
+   deallocate(c1h, c2h, c1f, c2f)
 
    call error_handler(E_MSG, 'update_wrf_bc', 'update_wrf_bc terminated normally.')
    call error_handler(E_MSG, 'update_wrf_bc', 'FINISHED update_wrf_bc.')

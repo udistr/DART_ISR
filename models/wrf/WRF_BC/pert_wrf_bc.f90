@@ -6,597 +6,499 @@
 
 program pert_wrf_bc
 
-! program to update BC file from 3dvar or filter output.
-! current version reads only wrf-netcdf file format.
+! Rewrites the lateral boundary conditions of one ensemble member so that they
+! start from the member's analysis and end at a (perturbed) state.
+!
+! Input files (current directory):
+!   wrfinput_this : member analysis, valid at the start time t0      (read only)
+!   wrfinput_next : (perturbed) state valid at the end time t1       (read only)
+!   wrfbdy_this   : boundary file to modify, e.g. the ensemble-mean
+!                   wrfbdy written by real.exe                       (OVERWRITTEN)
+!
+! wrfbdy_this may hold several boundary records between t0 and t1 (for
+! example hourly ERA5 records in a 6-hour cycle).  For every time t in
+! [t0, t1] the new mass-coupled boundary value is
+!
+!    B'(t) = B(t) + (1 - w) * d0 + w * d1,       w = (t - t0) / (t1 - t0)
+!
+! where B is the original boundary value, d0 = analysis - B(t0) and
+! d1 = wrfinput_next - B(t1).  B' is evaluated at the start and end of every
+! record and the tendencies are recomputed, so the temporal structure of the
+! original boundaries is kept while the member's analysis increment fades out
+! and its perturbation fades in.  With a single record this is identical to
+! the original pert_wrf_bc.  t1 must coincide with the end of a record;
+! records after t1 are not changed.
+!
+! WRF >= 4 conventions are used: potential temperature is read from THM (the
+! T_B* arrays hold the prognostic theta, i.e. THM), and fields are coupled with
+! the hybrid column mass c1*(MU+MUB)+c2 and the MAPFAC_UY/VX/MY map factors
+! (see module_couple_uv).  Older files without these variables fall back to
+! the original behaviour.
 
-! Input files: wrfinput_this, wrfbdy_this, and wrfinput_next.
-!              wrfbdy_this contains (at least) values at THIS time, and
-!                          tendencies valid from THIS to NEXT.
-
-use               types_mod, only : r8
-use           utilities_mod, only : file_exist, open_file, close_file, &
-                                    initialize_utilities, finalize_utilities, &
-                                    register_module, error_handler, E_ERR, E_MSG, &
-                                    logfileunit, timestamp
-use module_netcdf_interface, only : get_dims_cdf, get_gl_att_real_cdf, put_gl_att_real_cdf, &
-                                    get_var_3d_real_cdf, get_var_2d_real_cdf, &
+use               types_mod, only : r8, i8
+use           utilities_mod, only : initialize_utilities, finalize_utilities, &
+                                    error_handler, E_ERR, E_MSG, file_exist
+use module_netcdf_interface, only : get_dims_cdf, get_var_3d_real_cdf, get_var_2d_real_cdf, &
                                     put_var_3d_real_cdf, put_var_2d_real_cdf, &
                                     get_times_cdf, put_time_cdf, variable_exist
-use        module_couple_uv
-use         module_timediff, only : time_diff, find_time_index
+use        module_couple_uv, only : couple_uvw, couple_mass, get_hybrid_coefs, first_existing
+use         module_timediff, only : time_seconds
 
 implicit none
 
-! version controlled file description for error handling, do not edit
-character(len=256), parameter :: source   = &
-   "$URL$"
-character(len=32 ), parameter :: revision = "$Revision$"
-character(len=128), parameter :: revdate  = "$Date$"
+character(len=*), parameter :: source = 'pert_wrf_bc.f90'
 
-!-----------------------------------------------------------------------
+integer, parameter :: max_times = 100
+integer, parameter :: num3d     = 12
+logical, parameter :: debug     = .false.
 
-integer, parameter :: max_3d_variables = 20, &
-                      max_2d_variables = 20, &
-                      max_times        = 100
+character(len=80) :: this_file = 'wrfinput_this'
+character(len=80) :: next_file = 'wrfinput_next'
+character(len=80) :: bdy_file  = 'wrfbdy_this'
+character(len=80) :: time_name
 
-character(len=80) :: wrf_input_current_file, wrf_input_next_file, &
-                     wrf_bdy_file, time_name
+character(len=20) :: var3d(num3d), name_this, name_next
+character(len=5)  :: bdyname(4), tenname(4)
 
-character(len=20) :: var_name
+character(len=19), dimension(max_times) :: thistime, nexttime, bdytime, thisbdytime, nextbdytime
 
-character(len=20) :: var3d(max_3d_variables), &
-                     var2d(max_2d_variables)
+character(len=512) :: msgstring, msgstring2
 
-character(len=10), dimension(4) :: bdyname, tenname
+integer     :: ntimes_this, ntimes_next, ntimes_bdy, ntimes_tmp
+integer     :: i0, i1, k, n, nx, ny, nz, fx, fy, fz, ndims, dims(4)
+integer(i8) :: s0, s1
+integer(i8) :: rec_start(max_times), rec_end(max_times)
 
-character(len=19), dimension(max_times) :: udtime, bdytime, thisbdytime, &
-                                           nextbdytime, nexttime
-
-character(len=129) :: msgstring
-
-integer           :: ids, ide, jds, jde, kds, kde
-integer           :: num3d, num2d, ndims, nmoist
-integer           :: i,j,k,l,m,n
-integer           :: ntimes_bdy, ntimes_ud, ntimes_next, itime
-
-integer, dimension(4) :: dims
-
-real(r8), allocatable, dimension(:,:) :: tend2d, scnd2d, frst2d
-
-real(r8), allocatable, dimension(:,:,:) :: tend3d, scnd3d, frst3d, full3d, full3d_next
-
-real(r8), allocatable, dimension(:,:,:) :: u, v, w
-real(r8), allocatable, dimension(:,:,:) :: u_next, v_next, w_next
-
-real(r8), allocatable, dimension(:,  :) :: mu, mu_next, mub, msfu, msfv, msfm
-
-integer :: east_end, north_end
-
-logical, parameter :: debug = .false.
-
-real(r8) :: bdyfrq_old, bdyfrq, dtnext
+real(r8), allocatable, dimension(:,:)   :: mu, mu_next, mub, msfu, msfv, msfm
+real(r8), allocatable, dimension(:,:,:) :: u, v, w, u_next, v_next, w_next
+real(r8), allocatable, dimension(:,:,:) :: full, full_next
+real(r8), allocatable, dimension(:)     :: c1h, c2h, c1f, c2f
 
 !----------------------------------------------------------------------
 
 call initialize_utilities('pert_wrf_bc')
-call register_module(source, revision, revdate)
 
-wrf_input_current_file='wrfinput_this'
-wrf_input_next_file='wrfinput_next'
-wrf_bdy_file  ='wrfbdy_this'
-
-if((.not. file_exist(wrf_input_current_file)) .or. &
-   (.not. file_exist(wrf_input_next_file)) .or. &
-   (.not. file_exist(wrf_bdy_file))) then
-   write(msgstring, *)'wrfinput_this or wrfinput_next or wrfbdy_this is absent.'
-   call error_handler(E_ERR,'pert_wrf_bc',msgstring,source,revision,revdate)
+if ( .not. file_exist(this_file) .or. .not. file_exist(next_file) .or. &
+     .not. file_exist(bdy_file) ) then
+   call error_handler(E_ERR, 'pert_wrf_bc', &
+        'wrfinput_this, wrfinput_next or wrfbdy_this is missing', source)
 endif
 
-!--boundary variables
-bdyname(1)='_BXS'
-bdyname(2)='_BXE'
-bdyname(3)='_BYS'
-bdyname(4)='_BYE'
+bdyname(1) = '_BXS' ; tenname(1) = '_BTXS'   ! west
+bdyname(2) = '_BXE' ; tenname(2) = '_BTXE'   ! east
+bdyname(3) = '_BYS' ; tenname(3) = '_BTYS'   ! south
+bdyname(4) = '_BYE' ; tenname(4) = '_BTYE'   ! north
 
-!--boundary tendency variables
-tenname(1)='_BTXS'
-tenname(2)='_BTXE'
-tenname(3)='_BTYS'
-tenname(4)='_BTYE'
-
-!--3D need update
-nmoist = 7 
-num3d  = 5 + nmoist
-var3d(1)='U'
-var3d(2)='V'
-var3d(3)='W'
-var3d(4)='PH'
-var3d(5)='T'
-var3d(6)='QVAPOR'
-var3d(7)='QCLOUD'
-var3d(8)='QRAIN'
-var3d(9)='QICE'
-var3d(10)='QSNOW'
-var3d(11)='QGRAUP'
-var3d(12)='QNICE'
-
-!--2D need update
-num2d=5
-var2d(1)='MUB'
-var2d(2)='MU'
-var2d(3)='MAPFAC_U'
-var2d(4)='MAPFAC_V'
-var2d(5)='MAPFAC_M'
+var3d = (/ 'U     ', 'V     ', 'W     ', 'PH    ', 'T     ', 'QVAPOR', &
+           'QCLOUD', 'QRAIN ', 'QICE  ', 'QSNOW ', 'QGRAUP', 'QNICE ' /)
 
 !---------------------------------------------------------------------
+! times: analysis (t0), end of the forecast (t1) and the boundary records
 
-east_end=0
-north_end=0
-
-!---------------------------------------------------------------------
-!-- Current time in the first input file
 time_name = 'Times'
-call get_times_cdf( wrf_input_current_file, time_name, udtime, ntimes_ud, max_times, debug )
-!-- Next time in the next input file
-call get_times_cdf( wrf_input_next_file, time_name, nexttime, ntimes_next, max_times, debug )
+call get_times_cdf( this_file, time_name, thistime, ntimes_this, max_times, debug )
+call get_times_cdf( next_file, time_name, nexttime, ntimes_next, max_times, debug )
+call get_times_cdf( bdy_file,  time_name, bdytime,  ntimes_bdy,  max_times, debug )
 
-if(debug) print*, 'udtime = ',udtime(1)
-if(debug) print*, 'nexttime = ',nexttime(1)
+time_name = 'md___thisbdytimee_x_t_d_o_m_a_i_n_m_e_t_a_data_'
+call get_times_cdf( bdy_file, time_name, thisbdytime, ntimes_tmp, max_times, debug )
+time_name = 'md___nextbdytimee_x_t_d_o_m_a_i_n_m_e_t_a_data_'
+call get_times_cdf( bdy_file, time_name, nextbdytime, ntimes_tmp, max_times, debug )
 
-!-- list of boundary times
-call get_times_cdf( wrf_bdy_file, time_name, bdytime, ntimes_bdy, max_times, debug )
+s0 = time_seconds(thistime(1))
+s1 = time_seconds(nexttime(1))
 
-!-- Time index of current tendency - to grab from wrfbdy
-call find_time_index(bdytime, udtime(1), ntimes_bdy, itime)
+do k = 1, ntimes_bdy
+   rec_start(k) = time_seconds(thisbdytime(k))
+   rec_end(k)   = time_seconds(nextbdytime(k))
+enddo
 
-if(debug) print*, 'itime = ',itime
-if(debug) print*, 'bdytime = ',bdytime(itime)
+if ( s1 <= s0 ) then
+   write(msgstring, *) 'wrfinput_next (', nexttime(1), ') must be later than wrfinput_this (', &
+                       thistime(1), ')'
+   call error_handler(E_ERR, 'pert_wrf_bc', msgstring, source)
+endif
+
+! boundary record that contains the analysis time
+i0 = 0
+do k = 1, ntimes_bdy
+   if ( rec_start(k) <= s0 .and. s0 < rec_end(k) ) then
+      i0 = k
+      exit
+   endif
+enddo
+if ( i0 == 0 ) then
+   write(msgstring,  *) 'analysis time ', thistime(1), ' is not inside any boundary record'
+   write(msgstring2, *) 'wrfbdy_this covers ', thisbdytime(1), ' to ', nextbdytime(ntimes_bdy)
+   call error_handler(E_ERR, 'pert_wrf_bc', msgstring, source, text2=msgstring2)
+endif
+
+! boundary record that ends at the time of wrfinput_next
+i1 = 0
+do k = i0, ntimes_bdy
+   if ( rec_end(k) == s1 ) then
+      i1 = k
+      exit
+   endif
+enddo
+if ( i1 == 0 ) then
+   write(msgstring,  *) 'time of wrfinput_next (', nexttime(1), &
+                        ') is not the end of any boundary record'
+   write(msgstring2, *) 'wrfbdy_this covers ', thisbdytime(1), ' to ', nextbdytime(ntimes_bdy)
+   call error_handler(E_ERR, 'pert_wrf_bc', msgstring, source, text2=msgstring2)
+endif
+
+write(msgstring, '(A,I3,A,I3,A)') 'updating boundary records ', i0, ' to ', i1, &
+                                  ' between '//thistime(1)//' and '//nexttime(1)
+call error_handler(E_MSG, 'pert_wrf_bc', msgstring)
+
+! If the analysis is not at the start of its record, that record now starts at
+! t0 (as in update_wrf_bc).  rec_start keeps the original time because the
+! stored boundary values still refer to it.
+if ( s0 > rec_start(i0) ) then
+   thisbdytime(i0) = thistime(1)
+   time_name = 'md___thisbdytimee_x_t_d_o_m_a_i_n_m_e_t_a_data_'
+   call put_time_cdf( bdy_file, time_name, thisbdytime(i0), i0, debug )
+endif
 
 !---------------------------------------------------------------------
-!--First, the boundary frequency.
-time_name = 'md___thisbdytimee_x_t_d_o_m_a_i_n_m_e_t_a_data_'
-call get_times_cdf( wrf_bdy_file, time_name, &
-     thisbdytime, ntimes_bdy, max_times, debug )
-time_name = 'md___nextbdytimee_x_t_d_o_m_a_i_n_m_e_t_a_data_'
-call get_times_cdf( wrf_bdy_file, time_name, &
-     nextbdytime, ntimes_bdy, max_times, debug )
-call time_diff( thisbdytime(itime), nextbdytime(itime), bdyfrq_old ) 
+! 2D fields: column mass and map factors
 
-if(debug) then
-   write(unit=*, fmt='(a, f12.2)') &
-        'BDYFRQ=', bdyfrq_old
+call get_dims_cdf( this_file, 'MU', dims, ndims, debug )
+nx = dims(1)
+ny = dims(2)
+
+allocate(mu(nx,ny), mu_next(nx,ny), mub(nx,ny))
+allocate(msfu(nx+1,ny), msfv(nx,ny+1), msfm(nx,ny))
+
+call get_var_2d_real_cdf( this_file, 'MU',  mu,      nx, ny, 1, debug )
+call get_var_2d_real_cdf( next_file, 'MU',  mu_next, nx, ny, 1, debug )
+call get_var_2d_real_cdf( this_file, 'MUB', mub,     nx, ny, 1, debug )
+
+call get_var_2d_real_cdf( this_file, trim(first_existing(this_file, 'MAPFAC_UY', 'MAPFAC_U')), &
+                          msfu, nx+1, ny, 1, debug )
+call get_var_2d_real_cdf( this_file, trim(first_existing(this_file, 'MAPFAC_VX', 'MAPFAC_V')), &
+                          msfv, nx, ny+1, 1, debug )
+call get_var_2d_real_cdf( this_file, trim(first_existing(this_file, 'MAPFAC_MY', 'MAPFAC_M')), &
+                          msfm, nx, ny, 1, debug )
+
+call get_dims_cdf( this_file, 'T', dims, ndims, debug )
+nz = dims(3)
+allocate(c1h(nz), c2h(nz), c1f(nz+1), c2f(nz+1))
+call get_hybrid_coefs( this_file, nz, c1h, c2h, c1f, c2f )
+
+!---------------------------------------------------------------------
+! MU: the boundary arrays hold the perturbation column mass itself
+
+call update_all_sides_2d('MU', mu, mu_next, nx, ny)
+
+!---------------------------------------------------------------------
+! winds
+
+allocate(u(nx+1,ny,nz), v(nx,ny+1,nz), w(nx,ny,nz+1))
+allocate(u_next(nx+1,ny,nz), v_next(nx,ny+1,nz), w_next(nx,ny,nz+1))
+
+call get_var_3d_real_cdf( this_file, 'U', u,      nx+1, ny,   nz,   1, debug )
+call get_var_3d_real_cdf( next_file, 'U', u_next, nx+1, ny,   nz,   1, debug )
+call get_var_3d_real_cdf( this_file, 'V', v,      nx,   ny+1, nz,   1, debug )
+call get_var_3d_real_cdf( next_file, 'V', v_next, nx,   ny+1, nz,   1, debug )
+call get_var_3d_real_cdf( this_file, 'W', w,      nx,   ny,   nz+1, 1, debug )
+call get_var_3d_real_cdf( next_file, 'W', w_next, nx,   ny,   nz+1, 1, debug )
+
+call couple_uvw ( u,      v,      w,      mu,      mub, msfu, msfv, msfm, &
+                  c1h, c2h, c1f, c2f, 1, nx, 1, ny, 1, nz )
+call couple_uvw ( u_next, v_next, w_next, mu_next, mub, msfu, msfv, msfm, &
+                  c1h, c2h, c1f, c2f, 1, nx, 1, ny, 1, nz )
+
+!---------------------------------------------------------------------
+! 3D fields
+
+loop3d : do n = 1, num3d
+
+   if ( .not. variable_exist(bdy_file, trim(var3d(n))//'_BXS') ) then
+      call error_handler(E_MSG, 'pert_wrf_bc', 'no boundary arrays for '//trim(var3d(n))//', skipping')
+      cycle loop3d
+   endif
+
+   select case (trim(var3d(n)))
+
+   case ('U')
+      call update_all_sides_3d('U', u, u_next, nx+1, ny,   nz,   .false.)
+   case ('V')
+      call update_all_sides_3d('V', v, v_next, nx,   ny+1, nz,   .false.)
+   case ('W')
+      call update_all_sides_3d('W', w, w_next, nx,   ny,   nz+1, .false.)
+
+   case default
+      name_this = var3d(n)
+      name_next = var3d(n)
+      if ( trim(var3d(n)) == 'T' ) then
+         name_this = first_existing(this_file, 'THM', 'T')
+         name_next = first_existing(next_file, 'THM', 'T')
+         if ( name_this /= name_next ) then
+            call error_handler(E_ERR, 'pert_wrf_bc', &
+                 'THM is present in only one of wrfinput_this / wrfinput_next', source)
+         endif
+      endif
+
+      if ( .not. variable_exist(this_file, trim(name_this)) .or. &
+           .not. variable_exist(next_file, trim(name_next)) ) then
+         call error_handler(E_MSG, 'pert_wrf_bc', trim(name_this)// &
+              ' missing from wrfinput_this or wrfinput_next, skipping')
+         cycle loop3d
+      endif
+
+      call get_dims_cdf( this_file, trim(name_this), dims, ndims, debug )
+      fx = dims(1) ; fy = dims(2) ; fz = dims(3)
+
+      allocate(full(fx,fy,fz), full_next(fx,fy,fz))
+      call get_var_3d_real_cdf( this_file, trim(name_this), full,      fx, fy, fz, 1, debug )
+      call get_var_3d_real_cdf( next_file, trim(name_next), full_next, fx, fy, fz, 1, debug )
+
+      if ( trim(var3d(n)) == 'PH' ) then
+         call couple_mass(full,      mu,      mub, c1f, c2f, fx, fy, fz)
+         call couple_mass(full_next, mu_next, mub, c1f, c2f, fx, fy, fz)
+      else
+         call couple_mass(full,      mu,      mub, c1h, c2h, fx, fy, fz)
+         call couple_mass(full_next, mu_next, mub, c1h, c2h, fx, fy, fz)
+      endif
+
+      ! moisture variables (QVAPOR onwards) must stay non-negative
+      call update_all_sides_3d(trim(var3d(n)), full, full_next, fx, fy, fz, n >= 6)
+
+      deallocate(full, full_next)
+
+   end select
+
+enddo loop3d
+
+deallocate(mu, mu_next, mub, msfu, msfv, msfm)
+deallocate(u, v, w, u_next, v_next, w_next)
+deallocate(c1h, c2h, c1f, c2f)
+
+call error_handler(E_MSG,'pert_wrf_bc','pert_wrf_bc terminated normally.')
+call error_handler(E_MSG,'pert_wrf_bc','FINISHED pert_wrf_bc.')
+call error_handler(E_MSG,'pert_wrf_bc','Finished successfully.',source)
+call finalize_utilities()
+
+!=====================================================================
+contains
+!=====================================================================
+
+!---------------------------------------------------------------------
+! All four boundaries of a 3D variable.  f_this / f_next are the coupled
+! fields from wrfinput_this / wrfinput_next.
+
+subroutine update_all_sides_3d(vname, f_this, f_next, fx, fy, fz, clip)
+
+character(len=*), intent(in) :: vname
+integer,          intent(in) :: fx, fy, fz
+real(r8),         intent(in) :: f_this(fx, fy, fz), f_next(fx, fy, fz)
+logical,          intent(in) :: clip
+
+real(r8), allocatable :: slab_this(:,:,:), slab_next(:,:,:)
+integer :: m, nd, bd(4)
+
+do m = 1, 4
+   ! 3D boundary arrays are (along, level, width, Time)
+   call get_dims_cdf( bdy_file, trim(vname)//trim(bdyname(m)), bd, nd, debug )
+   allocate(slab_this(bd(1), bd(2), bd(3)), slab_next(bd(1), bd(2), bd(3)))
+   call extract_side_3d(f_this, fx, fy, fz, m, slab_this, bd(1), bd(2), bd(3))
+   call extract_side_3d(f_next, fx, fy, fz, m, slab_next, bd(1), bd(2), bd(3))
+   call update_records_3d(trim(vname)//trim(bdyname(m)), trim(vname)//trim(tenname(m)), &
+                          slab_this, slab_next, bd(1), bd(2), bd(3), clip)
+   deallocate(slab_this, slab_next)
+enddo
+
+end subroutine update_all_sides_3d
+
+!---------------------------------------------------------------------
+! All four boundaries of a 2D variable (MU).
+
+subroutine update_all_sides_2d(vname, f_this, f_next, fx, fy)
+
+character(len=*), intent(in) :: vname
+integer,          intent(in) :: fx, fy
+real(r8),         intent(in) :: f_this(fx, fy), f_next(fx, fy)
+
+real(r8), allocatable :: slab_this(:,:), slab_next(:,:)
+integer :: m, nd, bd(4)
+
+do m = 1, 4
+   ! 2D boundary arrays are (along, width, Time)
+   call get_dims_cdf( bdy_file, trim(vname)//trim(bdyname(m)), bd, nd, debug )
+   allocate(slab_this(bd(1), bd(2)), slab_next(bd(1), bd(2)))
+   call extract_side_2d(f_this, fx, fy, m, slab_this, bd(1), bd(2))
+   call extract_side_2d(f_next, fx, fy, m, slab_next, bd(1), bd(2))
+   call update_records_2d(trim(vname)//trim(bdyname(m)), trim(vname)//trim(tenname(m)), &
+                          slab_this, slab_next, bd(1), bd(2))
+   deallocate(slab_this, slab_next)
+enddo
+
+end subroutine update_all_sides_2d
+
+!---------------------------------------------------------------------
+! Boundary slab of side m (1=west, 2=east, 3=south, 4=north) of f(fx,fy,fz).
+! West/east slabs are (along=fy, level, width); south/north (along=fx, level, width).
+
+subroutine extract_side_3d(f, fx, fy, fz, m, slab, n1, n2, n3)
+
+integer,  intent(in)  :: fx, fy, fz, m, n1, n2, n3
+real(r8), intent(in)  :: f(fx, fy, fz)
+real(r8), intent(out) :: slab(n1, n2, n3)
+
+integer :: i, j, kz, l
+
+if ( n2 /= fz .or. ((m <= 2) .and. (n1 /= fy .or. n3 > fx)) .or. &
+                   ((m >= 3) .and. (n1 /= fx .or. n3 > fy)) ) then
+   write(msgstring, *) 'boundary dims ', n1, n2, n3, ' do not match field dims ', fx, fy, fz
+   call error_handler(E_ERR, 'extract_side_3d', msgstring, source)
 endif
-!-- time diff between this time and most recent (to shorten bdyfrq)
-call time_diff( udtime(1), nextbdytime(itime), bdyfrq ) 
 
-if(debug) print*, 'New bdyfrq = ',bdyfrq
+do l = 1, n3
+   do kz = 1, n2
+      select case (m)
+      case (1)                                  ! west
+         do j = 1, n1 ; slab(j, kz, l) = f(l,        j, kz) ; enddo
+      case (2)                                  ! east
+         do j = 1, n1 ; slab(j, kz, l) = f(fx+1-l,   j, kz) ; enddo
+      case (3)                                  ! south
+         do i = 1, n1 ; slab(i, kz, l) = f(i,        l, kz) ; enddo
+      case (4)                                  ! north
+         do i = 1, n1 ; slab(i, kz, l) = f(i,   fy+1-l, kz) ; enddo
+      end select
+   enddo
+enddo
 
-!-- time diff between nexttime and most recent (this should be zero)
-call time_diff( nexttime(1), nextbdytime(itime), dtnext ) 
-if(debug) print*, 'dtnext = ',dtnext
-if(abs(dtnext)>0.0) then
-   write(msgstring, *)'Times in wrfinput_next and wrfbdy_this are not same.'
-   call error_handler(E_ERR,'pert_wrf_bc',msgstring,source,revision,revdate)
+end subroutine extract_side_3d
+
+!---------------------------------------------------------------------
+
+subroutine extract_side_2d(f, fx, fy, m, slab, n1, n3)
+
+integer,  intent(in)  :: fx, fy, m, n1, n3
+real(r8), intent(in)  :: f(fx, fy)
+real(r8), intent(out) :: slab(n1, n3)
+
+integer :: i, j, l
+
+if ( ((m <= 2) .and. (n1 /= fy .or. n3 > fx)) .or. &
+     ((m >= 3) .and. (n1 /= fx .or. n3 > fy)) ) then
+   write(msgstring, *) 'boundary dims ', n1, n3, ' do not match field dims ', fx, fy
+   call error_handler(E_ERR, 'extract_side_2d', msgstring, source)
 endif
 
-
-!-- put in the new thisbdytime
-thisbdytime(itime) = udtime(1)
-time_name = 'md___thisbdytimee_x_t_d_o_m_a_i_n_m_e_t_a_data_'
-call put_time_cdf( wrf_bdy_file, time_name, &
-     thisbdytime(itime), itime, debug )
-
-!--For 2D variables
-!--Get mu, mub, msfu, msfv, and msfm
-
-do n=1,num2d
-   call get_dims_cdf( wrf_input_current_file, trim(var2d(n)), dims, ndims, debug )
-
-   select case(trim(var2d(n)))
-   case ('MU') ;
-      allocate(mu(dims(1), dims(2)))
-
-      call get_var_2d_real_cdf( wrf_input_current_file, trim(var2d(n)), mu, &
-           dims(1), dims(2), 1, debug )
-
-      allocate(mu_next(dims(1), dims(2)))
-
-      call get_var_2d_real_cdf( wrf_input_next_file, trim(var2d(n)), mu_next, &
-           dims(1), dims(2), 1, debug )
-
-      east_end=dims(1)+1
-      north_end=dims(2)+1
-   case ('MUB') ;
-      allocate(mub(dims(1), dims(2)))
-
-      call get_var_2d_real_cdf( wrf_input_current_file, trim(var2d(n)), mub, &
-           dims(1), dims(2), 1, debug )
-   case ('MAPFAC_U') ;
-      allocate(msfu(dims(1), dims(2)))
-
-      call get_var_2d_real_cdf( wrf_input_current_file, trim(var2d(n)), msfu, &
-           dims(1), dims(2), 1, debug )
-
-      if(debug) then
-         do j=1,dims(2)
-            write(unit=*, fmt='(2(a,i5), a, f12.8)') &
-                 'msfu(', dims(1), ',', j, ')=', msfu(dims(1),j)
-         enddo
-      endif
-
-   case ('MAPFAC_V') ;
-      allocate(msfv(dims(1), dims(2)))
-
-      call get_var_2d_real_cdf( wrf_input_current_file, trim(var2d(n)), msfv, &
-           dims(1), dims(2), 1, debug )
-
-      if(debug) then
-         do i=1,dims(1)
-            write(unit=*, fmt='(2(a,i5), a, f12.8)') &
-                 'msfv(', i, ',', dims(2), ')=', msfv(i,dims(2))
-         enddo
-      endif
-
-   case ('MAPFAC_M') ;
-      allocate(msfm(dims(1), dims(2)))
-
-      call get_var_2d_real_cdf( wrf_input_current_file, trim(var2d(n)), msfm, &
-           dims(1), dims(2), 1, debug )
-
-      if(debug) then
-         do i=1,dims(1)
-            write(unit=*, fmt='(2(a,i5), a, f12.8)') &
-                 'msfm(', i, ',', dims(2), ')=', msfm(i,dims(2))
-         enddo
-      endif
-
-   case default ;
-      print *, 'It is impossible here. var2d(n)=', trim(var2d(n))
+do l = 1, n3
+   select case (m)
+   case (1) ; do j = 1, n1 ; slab(j, l) = f(l,      j)      ; enddo
+   case (2) ; do j = 1, n1 ; slab(j, l) = f(fx+1-l, j)      ; enddo
+   case (3) ; do i = 1, n1 ; slab(i, l) = f(i,      l)      ; enddo
+   case (4) ; do i = 1, n1 ; slab(i, l) = f(i,      fy+1-l) ; enddo
    end select
 enddo
 
-if(debug) then
-   write(unit=*, fmt='(2(2x,a,e20.12)/2x,a,i2,2x,a,4i6)') &
-        'Sample mu =', mu(dims(1)/2,dims(2)/2), &
-        'Sample mub=', mub(dims(1)/2,dims(2)/2), &
-        'ndims=', ndims, 'dims=', (dims(i), i=1,ndims)
-endif
+end subroutine extract_side_2d
 
-if(east_end < 1 .or. north_end < 1) then
-   write(msgstring, *)'Wrong data for Boundary (east_end or north_end < 1).'
-   call error_handler(E_ERR,'pert_wrf_bc',msgstring,source,revision,revdate)
-endif
+!---------------------------------------------------------------------
+! Rewrite records i0..i1 of one 3D boundary array (value + tendency) with
+!   B'(t) = B(t) + (1-w(t))*d0 + w(t)*d1
+! a_this/a_next: coupled boundary slabs of the analysis (t0) and next state (t1).
+
+subroutine update_records_3d(bname, tname, a_this, a_next, n1, n2, n3, clip)
+
+character(len=*), intent(in) :: bname, tname
+integer,          intent(in) :: n1, n2, n3
+real(r8),         intent(in) :: a_this(n1, n2, n3), a_next(n1, n2, n3)
+logical,          intent(in) :: clip
+
+real(r8), allocatable, dimension(:,:,:) :: bval, tend, d0, d1, bstart, bend
+integer     :: kr
+integer(i8) :: ts, te
+real(r8)    :: w_start, w_end
+
+allocate(bval(n1,n2,n3), tend(n1,n2,n3), d0(n1,n2,n3), d1(n1,n2,n3), &
+         bstart(n1,n2,n3), bend(n1,n2,n3))
+
+! departure of the analysis from the original boundary state at t0
+call get_var_3d_real_cdf( bdy_file, bname, bval, n1, n2, n3, i0, debug )
+call get_var_3d_real_cdf( bdy_file, tname, tend, n1, n2, n3, i0, debug )
+d0 = a_this - (bval + tend*real(s0 - rec_start(i0), r8))
+
+! departure of wrfinput_next from the original boundary state at t1
+call get_var_3d_real_cdf( bdy_file, bname, bval, n1, n2, n3, i1, debug )
+call get_var_3d_real_cdf( bdy_file, tname, tend, n1, n2, n3, i1, debug )
+d1 = a_next - (bval + tend*real(rec_end(i1) - rec_start(i1), r8))
+
+do kr = i0, i1
+   call get_var_3d_real_cdf( bdy_file, bname, bval, n1, n2, n3, kr, debug )
+   call get_var_3d_real_cdf( bdy_file, tname, tend, n1, n2, n3, kr, debug )
+
+   ts = max(rec_start(kr), s0)
+   te = rec_end(kr)
+   w_start = real(ts - s0, r8) / real(s1 - s0, r8)
+   w_end   = real(te - s0, r8) / real(s1 - s0, r8)
+
+   bstart = bval + tend*real(ts - rec_start(kr), r8) + (1.0_r8 - w_start)*d0 + w_start*d1
+   bend   = bval + tend*real(te - rec_start(kr), r8) + (1.0_r8 - w_end  )*d0 + w_end  *d1
+
+   if (clip) then
+      bstart = max(0.0_r8, bstart)
+      bend   = max(0.0_r8, bend)
+   endif
+
+   tend = (bend - bstart) / real(te - ts, r8)
+
+   call put_var_3d_real_cdf( bdy_file, bname, bstart, n1, n2, n3, kr, debug )
+   call put_var_3d_real_cdf( bdy_file, tname, tend,   n1, n2, n3, kr, debug )
+enddo
+
+deallocate(bval, tend, d0, d1, bstart, bend)
+
+end subroutine update_records_3d
 
 !---------------------------------------------------------------------
 
-   do m=1,4
-      var_name='MU' // trim(bdyname(m))
+subroutine update_records_2d(bname, tname, a_this, a_next, n1, n3)
 
-      call get_dims_cdf( wrf_bdy_file, trim(var_name), dims, ndims, debug )
+character(len=*), intent(in) :: bname, tname
+integer,          intent(in) :: n1, n3
+real(r8),         intent(in) :: a_this(n1, n3), a_next(n1, n3)
 
-      allocate(frst2d(dims(1), dims(2)))
-      allocate(scnd2d(dims(1), dims(2)))
-      allocate(tend2d(dims(1), dims(2)))
+real(r8), allocatable, dimension(:,:) :: bval, tend, d0, d1, bstart, bend
+integer     :: kr
+integer(i8) :: ts, te
+real(r8)    :: w_start, w_end
 
-!-----Assign new BC values
-      select case(m)
-         case (1) ;             ! West boundary
-            do l=1,dims(2)
-            do j=1,dims(1)
-               frst2d(j,l) = mu(l,j)
-               scnd2d(j,l) = mu_next(l,j)
-            enddo
-            enddo
-         case (2) ;             ! East boundary
-            do l=1,dims(2)
-            do j=1,dims(1)
-               frst2d(j,l) = mu(east_end-l,j)
-               scnd2d(j,l) = mu_next(east_end-l,j)
-            enddo
-            enddo
-         case (3) ;             ! South boundary
-            do l=1,dims(2)
-            do i=1,dims(1)
-               frst2d(i,l) = mu(i,l)
-               scnd2d(i,l) = mu_next(i,l)
-            enddo
-            enddo
-         case (4) ;             ! North boundary
-            do l=1,dims(2)
-            do i=1,dims(1)
-               frst2d(i,l) = mu(i,north_end-l)
-               scnd2d(i,l) = mu_next(i,north_end-l)
-            enddo
-            enddo
-         case default ;
-            print *, 'It is impossible here. mu, m=', m
-      end select
+allocate(bval(n1,n3), tend(n1,n3), d0(n1,n3), d1(n1,n3), bstart(n1,n3), bend(n1,n3))
 
-!-----calculate new tendency 
+call get_var_2d_real_cdf( bdy_file, bname, bval, n1, n3, i0, debug )
+call get_var_2d_real_cdf( bdy_file, tname, tend, n1, n3, i0, debug )
+d0 = a_this - (bval + tend*real(s0 - rec_start(i0), r8))
 
-      tend2d = (scnd2d - frst2d)/bdyfrq
+call get_var_2d_real_cdf( bdy_file, bname, bval, n1, n3, i1, debug )
+call get_var_2d_real_cdf( bdy_file, tname, tend, n1, n3, i1, debug )
+d1 = a_next - (bval + tend*real(rec_end(i1) - rec_start(i1), r8))
 
-      if(debug) then
-         write(unit=*, fmt='(a,i2,2x,2a/3(a,e20.12,4x)/a,i2,2x,a,4i6)') &
-              'No.', n, 'Variable: ', trim(var_name), &
-              'Sampe frst2d=', frst2d(dims(1)/2,dims(2)/2), &
-                    'scnd2d=', scnd2d(dims(1)/2,dims(2)/2), &
-                    'tend2d=', tend2d(dims(1)/2,dims(2)/2), &
-              'ndims=', ndims, 'dims=', (dims(i), i=1,ndims)
-      endif
+do kr = i0, i1
+   call get_var_2d_real_cdf( bdy_file, bname, bval, n1, n3, kr, debug )
+   call get_var_2d_real_cdf( bdy_file, tname, tend, n1, n3, kr, debug )
 
-!-----output new variable at first time level
-      var_name='MU' // trim(bdyname(m))
-      call put_var_2d_real_cdf( wrf_bdy_file, trim(var_name), frst2d, &
-                                dims(1), dims(2), itime, debug )
-!-----output new tendency 
-      var_name='MU' // trim(tenname(m))
-      call put_var_2d_real_cdf( wrf_bdy_file, trim(var_name), tend2d, &
-                                dims(1), dims(2), itime, debug )
+   ts = max(rec_start(kr), s0)
+   te = rec_end(kr)
+   w_start = real(ts - s0, r8) / real(s1 - s0, r8)
+   w_end   = real(te - s0, r8) / real(s1 - s0, r8)
 
-      deallocate(frst2d)
-      deallocate(scnd2d)
-      deallocate(tend2d)
-   enddo
+   bstart = bval + tend*real(ts - rec_start(kr), r8) + (1.0_r8 - w_start)*d0 + w_start*d1
+   bend   = bval + tend*real(te - rec_start(kr), r8) + (1.0_r8 - w_end  )*d0 + w_end  *d1
+   tend   = (bend - bstart) / real(te - ts, r8)
 
-!---------------------------------------------------------------------
-!--For 3D variables
+   call put_var_2d_real_cdf( bdy_file, bname, bstart, n1, n3, kr, debug )
+   call put_var_2d_real_cdf( bdy_file, tname, tend,   n1, n3, kr, debug )
+enddo
 
-!--Get U
-   call get_dims_cdf( wrf_input_current_file, 'U', dims, ndims, debug )
+deallocate(bval, tend, d0, d1, bstart, bend)
 
-   allocate(u(dims(1), dims(2), dims(3)))
-
-   ids=1
-   ide=dims(1)-1
-   jds=1
-   jde=dims(2)
-   kds=1
-   kde=dims(3)
-
-   call get_var_3d_real_cdf( wrf_input_current_file, 'U', u, &
-                             dims(1), dims(2), dims(3), 1, debug )
-
-   allocate(u_next(dims(1), dims(2), dims(3)))
-
-   call get_var_3d_real_cdf( wrf_input_next_file, 'U', u_next, &
-                             dims(1), dims(2), dims(3), 1, debug )
-
-   if(debug) then
-      do j=1,dims(2)
-         write(unit=*, fmt='(2(a,i5), a, f12.8)') &
-              'u(', dims(1), ',', j, ',1)=', u(dims(1),j,1)
-      enddo
-   endif
-
-!--Get V
-   call get_dims_cdf( wrf_input_current_file, 'V', dims, ndims, debug )
-
-   allocate(v(dims(1), dims(2), dims(3)))
-
-   call get_var_3d_real_cdf( wrf_input_current_file, 'V', v, &
-                             dims(1), dims(2), dims(3), 1, debug )
-
-   allocate(v_next(dims(1), dims(2), dims(3)))
-
-   call get_var_3d_real_cdf( wrf_input_next_file, 'V', v_next, &
-                             dims(1), dims(2), dims(3), 1, debug )
-
-   if(debug) then
-      do i=1,dims(1)
-         write(unit=*, fmt='(2(a,i5), a, f12.8)') &
-              'v(', i, ',', dims(2), ',1)=', v(i,dims(2),1)
-      enddo
-   endif
-
-!--Get W
-   call get_dims_cdf( wrf_input_current_file, 'W', dims, ndims, debug )
-
-   allocate(w(dims(1), dims(2), dims(3)))
-
-   call get_var_3d_real_cdf( wrf_input_current_file, 'W', w, &
-                             dims(1), dims(2), dims(3), 1, debug )
-
-   allocate(w_next(dims(1), dims(2), dims(3)))
-
-   call get_var_3d_real_cdf( wrf_input_next_file, 'W', w_next, &
-                             dims(1), dims(2), dims(3), 1, debug )
-
-   if(debug) then
-      do i=1,dims(1)
-         write(unit=*, fmt='(2(a,i5), a, f12.8)') &
-              'w(', i, ',', dims(2), ',1)=', w(i,dims(2),1)
-      enddo
-   endif
-
-   if(debug) then
-      write(unit=*, fmt='(a,e20.12,4x)') &
-           'Before couple Sampe u=', u(dims(1)/2,dims(2)/2,dims(3)/2), &
-           'Before couple Sampe v=', v(dims(1)/2,dims(2)/2,dims(3)/2), &
-           'Before couple Sampe w=', w(dims(1)/2,dims(2)/2,dims(3)/2)
-   endif
-
-!---------------------------------------------------------------------
-!--Couple u, v, w.
-   call couple_uvw ( u, v, w, mu, mub, msfu, msfv, msfm, ids, ide, jds, jde, kds, kde )
-
-   call couple_uvw ( u_next, v_next, w_next, mu_next, mub, msfu, msfv, msfm, ids, ide, jds, jde, kds, kde )
-
-   if(debug) then
-      write(unit=*, fmt='(a,e20.12,4x)') &
-           'After  couple Sampe u=', u(dims(1)/2,dims(2)/2,dims(3)/2), &
-           'After  couple Sampe v=', v(dims(1)/2,dims(2)/2,dims(3)/2)
-   endif
-
-!---------------------------------------------------------------------
-!--For 3D variables
-
-   loop3d : do n = 1, num3d
-
-      if ( .not. variable_exist(wrf_input_current_file, trim(var3d(n))) ) cycle loop3d
-      write(6,*) 'Processing',trim(var3d(n))
-
-      call get_dims_cdf( wrf_input_current_file, trim(var3d(n)), dims, ndims, debug )
-
-      allocate(full3d(dims(1), dims(2), dims(3)))
-
-      allocate(full3d_next(dims(1), dims(2), dims(3)))
-
-      east_end=dims(1)+1
-      north_end=dims(2)+1
-
-      select case(trim(var3d(n)))
-         case ('U') ;           ! U
-            full3d(:,:,:)=u(:,:,:)
-            full3d_next(:,:,:)=u_next(:,:,:)
-         case ('V') ;           ! V
-            full3d(:,:,:)=v(:,:,:)
-            full3d_next(:,:,:)=v_next(:,:,:)
-         case ('W') ;           ! W
-            full3d(:,:,:)=w(:,:,:)
-            full3d_next(:,:,:)=w_next(:,:,:)
-         case ('T', 'PH', 'QVAPOR', 'QCLOUD', 'QRAIN', 'QICE', 'QSNOW', 'QGRAUP', 'QNICE') ;
-
-            call get_var_3d_real_cdf( wrf_input_current_file, trim(var3d(n)), full3d, &
-                                      dims(1), dims(2), dims(3), 1, debug )
-
-            call get_var_3d_real_cdf( wrf_input_next_file, trim(var3d(n)), full3d_next, &
-                                      dims(1), dims(2), dims(3), 1, debug )
-
-            if(debug) then
-               write(unit=*, fmt='(3a,e20.12,4x)') &
-                    'Before couple Sampe ', trim(var3d(n)), &
-                    '=', full3d(dims(1)/2,dims(2)/2,dims(3)/2)
-            endif
-
-            do k=1,dims(3)
-            do j=1,dims(2)
-            do i=1,dims(1)
-               full3d(i,j,k)=full3d(i,j,k)*(mu(i,j)+mub(i,j))
-               full3d_next(i,j,k)=full3d_next(i,j,k)*(mu_next(i,j)+mub(i,j))
-            enddo
-            enddo
-            enddo
-
-            if(debug) then
-               write(unit=*, fmt='(3a,e20.12,4x)') &
-                    'After  couple Sampe ', trim(var3d(n)), &
-                    '=', full3d(dims(1)/2,dims(2)/2,dims(3)/2)
-            endif
-         case default ;
-            print *, 'It is impossible here. var3d(', n, ')=', trim(var3d(n))
-      end select
-
-      do m=1,4
-         var_name=trim(var3d(n)) // trim(bdyname(m))
-         call get_dims_cdf( wrf_bdy_file, trim(var_name), dims, ndims, debug )
-
-         allocate(frst3d(dims(1), dims(2), dims(3)))
-         allocate(scnd3d(dims(1), dims(2), dims(3)))
-         allocate(tend3d(dims(1), dims(2), dims(3)))
-
-!-----Assign new BC values
-         select case(trim(bdyname(m)))
-            case ('_BXS') ;           ! West boundary
-               do l=1,dims(3)
-               do k=1,dims(2)
-               do j=1,dims(1)
-                  frst3d(j,k,l) = full3d(l,j,k)
-                  scnd3d(j,k,l) = full3d_next(l,j,k)
-               enddo
-               enddo
-               enddo
-            case ('_BXE') ;           ! East boundary
-               do l=1,dims(3)
-               do k=1,dims(2)
-               do j=1,dims(1)
-                  frst3d(j,k,l) = full3d(east_end-l,j,k)
-                  scnd3d(j,k,l) = full3d_next(east_end-l,j,k)
-               enddo
-               enddo
-               enddo
-            case ('_BYS') ;           ! South boundary
-               do l=1,dims(3)
-               do k=1,dims(2)
-               do i=1,dims(1)
-                  frst3d(i,k,l) = full3d(i,l,k)
-                  scnd3d(i,k,l) = full3d_next(i,l,k)
-               enddo
-               enddo
-               enddo
-            case ('_BYE') ;           ! North boundary
-               do l=1,dims(3)
-               do k=1,dims(2)
-               do i=1,dims(1)
-                  frst3d(i,k,l) = full3d(i,north_end-l,k)
-                  scnd3d(i,k,l) = full3d_next(i,north_end-l,k)
-               enddo
-               enddo
-               enddo
-            case default ;
-               write(msgstring, *)'impossible bdyname(', m, ')=', trim(bdyname(m))
-               call error_handler(E_ERR,'pert_wrf_bc',msgstring,source,revision,revdate)
-         end select
-
-!--------Make sure that microphysics variables are not negatives.
-
-         if(n >= 6) then
-            frst3d(:,:,:) = max(0.0_r8,frst3d(:,:,:))
-            scnd3d(:,:,:) = max(0.0_r8,scnd3d(:,:,:))
-         endif
-
-!--------calculate new tendency
-
-         tend3d = (scnd3d - frst3d)/bdyfrq
-
-         if(debug) then
-            write(unit=*, fmt='(a,i2,2x,2a/3(a,e20.12,4x)/a,i2,2x,a,4i6)') &
-                 'No.', n, 'Variable: ', trim(var_name), &
-                 'Sampe o frst3d=', frst3d(dims(1)/2,dims(2)/2,dims(3)/2), &
-                         'scnd3d=', scnd3d(dims(1)/2,dims(2)/2,dims(3)/2), &
-                         'tend3d=', tend3d(dims(1)/2,dims(2)/2,dims(3)/2), &
-                 'ndims=', ndims, 'dims=', (dims(i), i=1,ndims)
-         endif
-
-!-----output new variable at first time level
-         var_name=trim(var3d(n)) // trim(bdyname(m))
-         call put_var_3d_real_cdf( wrf_bdy_file, trim(var_name), frst3d, &
-                                   dims(1), dims(2), dims(3), itime, debug )
-
-!-----output new tendency 
-         var_name=trim(var3d(n)) // trim(tenname(m))
-         call put_var_3d_real_cdf( wrf_bdy_file, trim(var_name), tend3d, &
-                                   dims(1), dims(2), dims(3), itime, debug )
-
-         deallocate(frst3d)
-         deallocate(scnd3d)
-         deallocate(tend3d)
-      enddo
-
-      deallocate(full3d)
-      deallocate(full3d_next)
-
-   enddo loop3d
-
-   deallocate(mu)
-   deallocate(mu_next)
-   deallocate(mub)
-   deallocate(msfu)
-   deallocate(msfv)
-   deallocate(msfm)
-   deallocate(u)
-   deallocate(v)
-   deallocate(w)
-   deallocate(u_next)
-   deallocate(v_next)
-   deallocate(w_next)
-
-
-   call error_handler(E_MSG,'pert_wrf_bc','pert_wrf_bc terminated normally.')
-   call error_handler(E_MSG,'pert_wrf_bc','FINISHED pert_wrf_bc.')
-   call error_handler(E_MSG,'pert_wrf_bc','Finished successfully.',source,revision,revdate)
-   call finalize_utilities()
- 
+end subroutine update_records_2d
 
 end program pert_wrf_bc
 

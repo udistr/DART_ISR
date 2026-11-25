@@ -17,6 +17,7 @@ MODULE module_netcdf_interface
 public :: get_dims_cdf,      &
         get_gl_att_real_cdf, &
         put_gl_att_real_cdf, &
+        get_var_1d_real_cdf, &
         get_var_3d_real_cdf, &
         get_var_2d_real_cdf, &
         put_var_3d_real_cdf, &
@@ -205,7 +206,7 @@ subroutine get_var_3d_real_cdf( fname, var, data, &
      write(6,*) i2, idims(2)
      write(6,*) i3, idims(3)
      write(6,*) time, idims(4)
-     stop
+     call error_handler(E_ERR, "get_var_3d_real_cdf", "array dimensions do not match the file (see above)", source, revision, revdate)
 
   end if
 
@@ -230,6 +231,58 @@ contains
   end subroutine check
 
 end subroutine get_var_3d_real_cdf
+
+!--------------------------------------------------------------------
+
+subroutine get_var_1d_real_cdf( fname, var, data, i1, time, debug )
+
+! Read one time level of a (Time, n) variable, e.g. the WRF hybrid
+! vertical coordinate coefficients C1H(Time, bottom_top).
+
+  implicit none
+
+  integer,                 intent(in) :: i1, time
+  character (len=80),      intent(in) :: fname
+  logical,                 intent(in) :: debug
+  character (len=*),       intent(in) :: var
+  real(r8), dimension(i1), intent(out) :: data
+
+  integer :: cdfid, id_data, ndims, i
+  integer :: idims(4), dimids(4)
+
+  if(debug) write(6,*) ' open netcdf file ', trim(fname)
+
+  call check( nf90_open(fname, NF90_NOWRITE, cdfid) )
+  call check( nf90_inq_varid(cdfid, var, id_data) )
+  call check( nf90_Inquire_Variable(cdfid, id_data, ndims=ndims, dimids=dimids) )
+
+  do i=1,ndims
+     call check( nf90_inquire_dimension(cdfid, dimids(i), len=idims(i)) )
+  enddo
+
+  if ( ndims /= 2 ) then
+     write(errstring, *) trim(var), ' has ', ndims, ' dimensions, expected 2 (n, Time)'
+     call error_handler(E_ERR, 'get_var_1d_real_cdf', errstring, source, revision, revdate)
+  endif
+  if ( i1 /= idims(1) .or. time > idims(2) ) then
+     write(errstring, *) trim(var), ': expected length ', i1, ' found ', idims(1)
+     call error_handler(E_ERR, 'get_var_1d_real_cdf', errstring, source, revision, revdate)
+  endif
+
+  call check( nf90_get_var(cdfid, id_data, data, start = (/ 1, time /), count = (/ i1, 1 /)) )
+  call check( nf90_close(cdfid) )
+
+contains
+
+  ! Internal subroutine - checks error status after each netcdf, prints
+  !                       text message each time an error code is returned.
+  subroutine check(istatus)
+    integer, intent (in) :: istatus
+    if(istatus /= nf90_noerr) call error_handler(E_ERR, 'get_var_1d_real_cdf', &
+       trim(nf90_strerror(istatus)), source, revision, revdate)
+  end subroutine check
+
+end subroutine get_var_1d_real_cdf
 
 !--------------------------------------------------------------------
 
@@ -278,7 +331,7 @@ subroutine get_var_2d_real_cdf( fname, var, data, &
      write(6,*) i1, idims(1)
      write(6,*) i2, idims(2)
      write(6,*) time, idims(4)
-     stop
+     call error_handler(E_ERR, "get_var_2d_real_cdf", "array dimensions do not match the file (see above)", source, revision, revdate)
 
   end if
 
@@ -349,7 +402,7 @@ subroutine put_var_3d_real_cdf( fname, var, data, &
      write(6,*) i2, idims(2)
      write(6,*) i3, idims(3)
      write(6,*) time, idims(4)
-     stop
+     call error_handler(E_ERR, "put_var_3d_real_cdf", "array dimensions do not match the file (see above)", source, revision, revdate)
 
   end if
 
@@ -416,7 +469,7 @@ subroutine put_var_2d_real_cdf( fname, var, data, &
      write(6,*) i1, idims(1)
      write(6,*) i2, idims(2)
      write(6,*) time, idims(3)
-     stop
+     call error_handler(E_ERR, "put_var_2d_real_cdf", "array dimensions do not match the file (see above)", source, revision, revdate)
 
   end if
 
