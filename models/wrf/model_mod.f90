@@ -283,6 +283,8 @@ integer, parameter :: map_cassini = 6, map_cyl = 5
 
 real (kind=r8), PARAMETER    :: kappa = 2.0_r8/7.0_r8 ! gas_constant / cp
 real (kind=r8), PARAMETER    :: ts0 = 300.0_r8        ! Base potential temperature for all levels.
+! Earth radius used by WRF/WPS to express lat-lon grid spacing (DX, DY) in metres.
+real (kind=r8), PARAMETER    :: WRF_EARTH_RADIUS_M = 6370000.0_r8
 
 ! hybrid_opt 2 is a hybrid coordinate - terrain following at the
 ! surface, and straight pressure levels at the top.
@@ -7408,8 +7410,22 @@ real(r8) :: latinc,loninc
 
    if ( wrf%dom(id)%scm ) then
 ! JPH -- set to zero which should cause the map utils to return NaNs if called
-      latinc = 0.0_r8 
-      loninc = 0.0_r8 
+      latinc = 0.0_r8
+      loninc = 0.0_r8
+   else if ( wrf%dom(id)%map_proj == map_cassini .or. &
+             wrf%dom(id)%map_proj == map_cyl ) then
+      ! Regular lat-lon grid (WRF MAP_PROJ=6), regional or global.
+      ! WRF stores the grid spacing in metres on a sphere of radius 6370 km,
+      ! so convert DX/DY back to degrees. The previous formulas (180/sn and
+      ! 360/we) are only valid for global domains; on a regional lat-lon grid
+      ! they put every observation in the wrong place.
+      latinc = wrf%dom(id)%dy / (WRF_EARTH_RADIUS_M * deg2rad)
+      loninc = wrf%dom(id)%dx / (WRF_EARTH_RADIUS_M * deg2rad)
+      call check_latlon_increments(id, latinc, loninc)
+      ! TRUELAT1/2 are not used by these projections; WRF writes 1.e20 for
+      ! them, which makes map_set print a spurious 'Set true latitude' error.
+      if (abs(truelat1) > 90.0_r8) truelat1 = 0.0_r8
+      if (abs(truelat2) > 90.0_r8) truelat2 = 0.0_r8
    else
       latinc = 180.0_r8/wrf%dom(id)%sn
       loninc = 360.0_r8/wrf%dom(id)%we
@@ -7459,6 +7475,40 @@ real(r8) :: latinc,loninc
                  truelat2=truelat2  )
 
 end subroutine setup_map_projection
+
+!--------------------------------------------
+! Stop if the lat-lon grid spacing derived from DX/DY does not match the
+! spacing of the XLAT/XLONG arrays (e.g. a rotated lat-lon grid, which the
+! projection code here does not support). Failing loudly is better than
+! silently interpolating observations at the wrong grid points.
+
+subroutine check_latlon_increments(id, latinc, loninc)
+
+integer,  intent(in) :: id
+real(r8), intent(in) :: latinc, loninc
+
+real(r8) :: arr_latinc, arr_loninc, dlon
+integer  :: we, sn
+
+we = wrf%dom(id)%we
+sn = wrf%dom(id)%sn
+if (we < 2 .or. sn < 2) return
+
+arr_latinc = (wrf%dom(id)%latitude(1,sn) - wrf%dom(id)%latitude(1,1)) / real(sn-1, r8)
+dlon = wrf%dom(id)%longitude(we,1) - wrf%dom(id)%longitude(1,1)
+if (dlon < 0.0_r8) dlon = dlon + 360.0_r8
+arr_loninc = dlon / real(we-1, r8)
+
+if (abs(arr_latinc - latinc) > 0.01_r8*abs(latinc) .or. &
+    abs(arr_loninc - loninc) > 0.01_r8*abs(loninc)) then
+   write(msgstring2, '(A,2F12.6)') 'lat/lon increments from DX/DY:     ', latinc, loninc
+   write(msgstring3, '(A,2F12.6)') 'lat/lon increments from XLAT/XLONG:', arr_latinc, arr_loninc
+   call error_handler(E_ERR, 'setup_map_projection', &
+        'inconsistent lat-lon grid spacing (rotated lat-lon grids are not supported)', &
+        source, text2=msgstring2, text3=msgstring3)
+endif
+
+end subroutine check_latlon_increments
 
 !--------------------------------------------
 !--------------------------------------------
