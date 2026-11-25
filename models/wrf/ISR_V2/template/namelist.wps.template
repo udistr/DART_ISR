@@ -1,0 +1,41 @@
+&share
+ wrf_core             = 'ARW'
+ max_dom              = 1
+ start_date           = '2025-03-00_03:00:00'
+ end_date             = '2025-03-00_18:00:00'
+ interval_seconds     = 3600
+ io_form_geogrid      = 2
+ debug_level          = 0
+/
+
+&geogrid
+ parent_id            = 1
+ parent_grid_ratio    = 1
+ i_parent_start       = 1
+ j_parent_start       = 1
+ e_we                 = 480
+ e_sn                 = 360
+ dx                   = 5000
+ dy                   = 5000
+ map_proj             = 'lambert'
+ ref_lat              = 31.500
+ ref_lon              = 35
+ truelat1             = 26.500
+ truelat2             = 36.500
+ stand_lon            = 35
+ geog_data_res        = '30s+default'
+ geog_data_path = '/shared/WPS_GEOG/'
+ opt_geogrid_tbl_path = './geogrid/'
+/
+
+&ungrib
+ out_format           = 'WPS'
+ prefix               = 'FILE'
+/
+
+&metgrid
+ fg_name              = 'FILE'
+ io_form_metgrid      = 2
+ opt_metgrid_tbl_path = './metgrid'
+/
+
