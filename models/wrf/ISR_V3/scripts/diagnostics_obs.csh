@@ -59,7 +59,13 @@
   end
   readlink -f obs_seq.final_* >! flist
 
+  # TERMLEVEL = 1 in input.nml (warnings are fatal) is kept for filter, but
+  # obs_diag warns when one observation type uses two vertical coordinates
+  # (radiosonde mandatory levels in pressure, significant-level winds in
+  # height) and then stopped without writing any diagnostics.
   cat >! script.sed << EOF
+  /TERMLEVEL/c\
+  TERMLEVEL = 2,
   /obs_sequence_name/c\
   obs_sequence_name = '',
   /obs_sequence_list/c\
