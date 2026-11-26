@@ -16,7 +16,8 @@
 # filter assimilates the observations in (DATE - ASSIM_INT/2, DATE + ASSIM_INT/2].
 #  - MADIS hourly files cover about one hour (METAR: HH-15min..HH+45min,
 #    mesonet: HH:00..HH:59), so every hour that touches the window is
-#    converted; filter drops the observations outside its window.
+#    converted, and obs_sequence_tool keeps the observations inside the window
+#    (filter stops if obs_seq.out has observations before its window).
 #  - IMS files are snapshots at full hours; the full hours inside the window
 #    are used.
 
@@ -30,6 +31,7 @@ mkdir -p data_ims data_madis ${OUTPUT_DIR}/OBS ${OUTPUT_DIR}/${DATE}
 cp ${SHELL_SCRIPTS_DIR}/get_madis.csh .
 cp ${SHELL_SCRIPTS_DIR}/convert_madis.csh .
 cp ${SHELL_SCRIPTS_DIR}/madis_conv.csh .
+cp ${SHELL_SCRIPTS_DIR}/subset_madis.py .
 cp ${TEMPLATE_DIR}/input.nml.template input.nml
 
 if ( -e ${OUTPUT_DIR}/OBS/obs_seq.out_${DATE} ) then
@@ -69,8 +71,24 @@ set MADIS_END   = `date -u -d @${madis_end}   "+%Y %-m %-d %-H"`
 
 # remove files of a previous date so they cannot be merged by mistake
 set nonomatch
-${REMOVE} data_madis/obs_seq_* data_ims/*
+${REMOVE} data_madis/obs_seq_* data_ims/* madis_subset madis_subset.part
 unset nonomatch
+
+# The MADIS files are global. Keep only the reports near the domain, which
+# makes the conversion much faster and gives the same observations inside the
+# obs_sequence_tool box (madis_conv.csh reads ./madis_subset if it exists,
+# otherwise the full files).
+set hours = ()
+set t = $madis_start
+while ( $t <= $madis_end )
+  set hours = ( $hours `date -u -d @$t "+%Y%m%d_%H00"` )
+  @ t += 3600
+end
+python -I subset_madis.py input.nml ${MADIS_DATA} madis_subset $hours >&! log.subset_madis
+if ( $status != 0 ) then
+  echo "WARNING: subset_madis.py failed (see ${OBSPROC_DIR}/log.subset_madis); converting the full MADIS files"
+  ${REMOVE} madis_subset madis_subset.part
+endif
 
 echo "converting MADIS data from ${MADIS_START} to ${MADIS_END} (Y M D H)"
 ./convert_madis.csh ${MADIS_START} ${MADIS_END}
@@ -142,6 +160,14 @@ if ( -z obs_files.txt ) then
   exit 1
 endif
 echo "merging:" `cat obs_files.txt`
+
+# keep only filter's window (DATE - half, DATE + half]; the converted hours
+# reach beyond it. first_obs/last_obs are inclusive, so start 1 s after
+# DATE - half (an observation exactly then belongs to the previous cycle)
+set first_obs = (`echo ${DATE} -${half_min}m -g | ./advance_time`)
+set last_obs  = (`echo ${DATE}  ${half_min}m -g | ./advance_time`)
+@ first_obs[2] += 1
+sed -i "/&obs_sequence_tool_nml/a\   first_obs_days     = ${first_obs[1]},\n   first_obs_seconds  = ${first_obs[2]},\n   last_obs_days      = ${last_obs[1]},\n   last_obs_seconds   = ${last_obs[2]}," input.nml
 
 ${DART_DIR}/models/wrf/work/obs_sequence_tool >&! log.obs_sequence_tool
 if ( ! -e obs_seq.out ) then

@@ -4,14 +4,13 @@
 # by UCAR, "as is", without charge, subject to all terms of use at
 # http://www.image.ucar.edu/DAReS/DART/DART_download
 #
-# madis converter - reads in the madis netcdf hourly files
-# and output a DART obs_seq file.  this is a one-for-one process; to do the
-# next phase where all obs within particular time windows are selected,
-# see the 'windowing.csh' script.
+# madis converter - reads in the madis netcdf hourly files of one type from
+# the start to the end hour and writes them all to one DART obs_seq file,
+# ./data_madis/obs_seq_<type>. get_obs.csh merges the types and keeps the
+# observations of the assimilation window.
 #
-# this script requires the executable 'advance_time' to be
-# built and exist in the current directory, and advance_time
-# requires an input.nml namelist file.
+# this script requires the converter convert_madis_<type> and its
+# input.nml in the current directory.
 
 
 # set the following variable to true if you're planning to pass the 
@@ -62,6 +61,9 @@ set daily = true
 # assumes directory structure under this location with the naming
 # convention: .../YYYYMM/DD/${type}
 set src_base_dir = /shared/DART/MADIS
+# get_obs.csh writes copies of the MADIS files cut down to the domain to
+# ./madis_subset (see subset_madis.py); they convert much faster
+if ( -d madis_subset ) set src_base_dir = ${cwd}/madis_subset
 #set HH = `printf %02d $start_hour`
 #set DATE = `echo ${2}${3}${4}${HH} +3h | ./advance_time`
 set out_dir = ./data_madis/ #/shared/DART/ISR/output/${DATE}/MADIS/
@@ -70,39 +72,16 @@ set obs_out = obs_seq.${type}
 
 # end of things you should have to set in this script
 
-# convert the start and stop times to gregorian days, so we can
-# compute total number of hours including rolling over month and
-# year boundaries.  make sure all values have leading 0s if they
-# are < 10.  do the end time first so we can use the same values
-# to set the initial hour while we are doing the total hours calc.
-
-# the output of advance time with the -g input is:
-#   gregorian_day_number  seconds
-# use $var[1] to return just the day number, $var[2] for secs.
-
-set mon2=`printf %02d $end_month`
-set day2=`printf %02d $end_day`
-set  hr2=`printf %02d $end_hour`
-set end_t=(`echo ${end_year}${mon2}${day2}${hr2} 0 -g | ./advance_time`)
-
-set mon2=`printf %02d $start_month`
-set day2=`printf %02d $start_day`
-set  hr2=`printf %02d $start_hour`
-set start_t=(`echo ${start_year}${mon2}${day2}${hr2} 0 -g | ./advance_time`)
-
-# the output of this call is a string YYYYMMDDHH
-# see below for help in how to easily parse this up into words
-set curhr=`echo ${start_year}${mon2}${day2}${hr2} 0 | ./advance_time`
-
-# how many total hours are going to be processed? (for the loop counter)
-if ( $start_t[2] > $end_t[2]) then
-   @ end_t[2] += 86400
-   @ end_t[1] -= 1
-endif
-@ totaldays = ( $end_t[1] - $start_t[1] ) 
-@ totalsecs = ( $end_t[2] - $start_t[2] ) 
-@ totalhrs = ($totaldays * 24) + ($totalsecs / 3600) + 1
-echo days, secs = hrs: $totaldays, $totalsecs = $totalhrs
+# number of hours from the start to the end hour (inclusive), including
+# rolling over day, month and year boundaries. GNU date (UTC) is used for
+# the time arithmetic instead of DART's advance_time: every start of a
+# program from the shared file system can take a minute or more when the
+# head node is busy, and this loop needed two per hour.
+set t_start = `date -u -d "${start_year}-${start_month}-${start_day} ${start_hour}:00 UTC" +%s`
+set t_end   = `date -u -d "${end_year}-${end_month}-${end_day} ${end_hour}:00 UTC" +%s`
+@ totalhrs = ( $t_end - $t_start ) / 3600 + 1
+echo hours to process: $totalhrs
+set t_cur = $t_start
 
 # clean up before starting loop
 rm -f $obs_out
@@ -111,26 +90,19 @@ rm -f $obs_out
 set h=1
 while ( $h <= $totalhrs )
 
-  # parse out the parts from a string which is YYYYMMDDHH
-  # use cut with the byte option to pull out columns 1-4, 5-6, 7-8, 9-10
+  # the current hour as YYYYMMDDHH, and its parts
+  set curhr=`date -u -d @${t_cur} +%Y%m%d%H`
   set  year=`echo $curhr | cut -b1-4`
   set month=`echo $curhr | cut -b5-6`
   set   day=`echo $curhr | cut -b7-8`
   set  hour=`echo $curhr | cut -b9-10`
 
-  # compute the equivalent gregorian day here.
-  set g=(`echo ${year}${month}${day}${hour} 0 -g | ./advance_time`)
-  set gregday=$g[1]
-  set gregsec=$g[2]
-
   # status/debug - comment in or out as desired.
   echo starting processing for ${year} ${month} ${day} ${hour}
-  #echo which is gregorian day: $gregday, $gregsec
 
   ##################################################################
 
-  # $year, $month, $day, $hour, and $gregday, $gregsec are available
-  # to be used as needed.
+  # $year, $month, $day and $hour are available to be used as needed.
 
   ##################################################################
 
@@ -176,9 +148,6 @@ while ( $h <= $totalhrs )
 
   # if the input is still zipped, unzip it
   if ( -f $src_dir/${infn}.gz ) gunzip $src_dir/${infn}.gz
-  if ( ! -f $src_dir/$infn ) echo input filename $src_dir/$infn not found
-
-  ln -sf $src_dir/$infn  ${type}_input.nc
 
   # set these to T or F as you wish:
   # the rawinsonde converter reads two logicals from standard input to
@@ -195,7 +164,12 @@ while ( $h <= $totalhrs )
     set instring = ''
   endif
 
-  echo $instring | ./convert_madis_${type} >&! out.convert_madis_${type}
+  if ( -f $src_dir/$infn ) then
+    ln -sf $src_dir/$infn  ${type}_input.nc
+    echo $instring | ./convert_madis_${type} >&! out.convert_madis_${type}
+  else
+    echo input filename $src_dir/$infn not found, hour skipped
+  endif
 
   # The converters append to an existing $obs_out, so all hours of the window
   # accumulate in one file, which is moved after the loop. (Moving it at hour
@@ -204,10 +178,8 @@ while ( $h <= $totalhrs )
 
   ##################################################################
 
-  # advance the hour; the output is YYYYMMDDHH
-  set curhr=`echo ${year}${month}${day}${hour} +1h | ./advance_time`
-
-  # advance the loop counter
+  # advance the hour and the loop counter
+  @ t_cur += 3600
   @ h += 1
  
 end
