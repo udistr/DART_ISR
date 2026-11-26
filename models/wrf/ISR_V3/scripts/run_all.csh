@@ -25,8 +25,14 @@ cp ${TEMPLATE_DIR}/input.nml.template input.nml
 set datea  = `echo $dateinit $ASSIM_INT_HOURS | ${DART_DIR}/models/wrf/work/advance_time`
 set dateb  = `echo $datea $ASSIM_INT_HOURS | ${DART_DIR}/models/wrf/work/advance_time`
 
-# get data and run ungrib.exe, metgrid.exe and real.exe
-./gen_retro_icbc.csh ${dateinit} ${datea} ${paramfile}
+# get data and run ungrib.exe, metgrid.exe and real.exe (skipped if already done,
+# e.g. because gen_pert_bank.csh needed the first wrfinput)
+set gda = (`echo $datea 0 -g | ${DART_DIR}/models/wrf/work/advance_time`)
+if ( -e ${OUTPUT_DIR}/${dateinit}/wrfbdy_d01_${gda[1]}_${gda[2]}_mean ) then
+  echo "initial and boundary conditions for ${dateinit} already exist"
+else
+  ./gen_retro_icbc.csh ${dateinit} ${datea} ${paramfile}
+endif
 
 # run ensemble of simulations for the next time step
 ./init_ensemble_var.csh ${dateinit} ${paramfile}

@@ -130,12 +130,13 @@ EOF
 #SBATCH --output=gen_pert.%j.out
 #SBATCH --error=gen_pert.%j.err
 #SBATCH --nodes=1
-#SBATCH --ntasks=1
-#SBATCH --cpus-per-task=4
+#SBATCH --ntasks=4
+#SBATCH --cpus-per-task=1
 #SBATCH --mem=8G
 
 cd ${mdir}
-srun ./da_wrfvar.exe >& output.wrfvar
+# conda Open MPI (same as da_wrfvar.exe); param.csh put it first in PATH
+mpirun -np 4 ./da_wrfvar.exe >& output.wrfvar
 if [ ! -e wrfvar_output ]; then echo "da_wrfvar.exe failed, see ${mdir}/output.wrfvar"; exit 1; fi
 mv wrfvar_output wrfinput_d01
 

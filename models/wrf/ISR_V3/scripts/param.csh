@@ -9,6 +9,15 @@
 #                        ASSIM_INT_MINUTES support needs to be added to param.csh,
 #                        it is referenced in assim_advance.csh but not declared in param.csh
 
+# MPI: WRF, real.exe, WRFDA and DART are built with the Open MPI (5.x) of the
+# gcc_env conda environment. The login profile (/etc/profile.d/zippy_efa.sh)
+# puts Amazon's Open MPI (4.x) first in PATH, and its mpirun cannot start these
+# programs as one parallel job. Every script sources this file, so this makes
+# mpirun consistent no matter which shell started the run.
+if ( "$PATH" !~ /shared/miniconda3/envs/gcc_env/bin:* ) then
+   setenv PATH /shared/miniconda3/envs/gcc_env/bin:${PATH}
+endif
+
 # Set up environment. Current settings are for NCAR's Derecho
 #module load nco          # set this appropriately #%%%#
 #module load ncl/6.6.2    # set this appropriately #%%%#
